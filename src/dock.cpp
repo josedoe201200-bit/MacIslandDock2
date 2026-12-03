@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -48,6 +49,20 @@ constexpr UINT kMenuPin = 2;
 constexpr UINT kMenuClose = 3;
 constexpr UINT kMenuAutoHide = 4;
 constexpr UINT kMenuQuit = 5;
+constexpr UINT kMenuAdd = 6;
+constexpr UINT kMenuMoveLeft = 7;
+constexpr UINT kMenuMoveRight = 8;
+constexpr UINT kMenuToggleBackground = 9;
+constexpr UINT kMenuToggleDots = 10;
+constexpr UINT kMenuResetLook = 11;
+constexpr UINT kMenuSizeBase = 100;     // + indice en kSizeOptions
+constexpr UINT kMenuMagBase = 200;      // + indice en kMagOptions
+constexpr UINT kMenuOpacityBase = 300;  // + indice en kOpacityOptions
+constexpr UINT kMenuGapBase = 400;      // + indice en kGapOptions
+constexpr int kSizeOptions[] = {32, 40, 48, 56, 64};
+constexpr int kMagOptions[] = {100, 125, 150, 175, 200};
+constexpr int kOpacityOptions[] = {0, 20, 40, 60, 80, 100};
+constexpr int kGapOptions[] = {0, 4, 8, 12, 16};
 constexpr double kPi = 3.14159265358979323846;
 
 struct Rc {
@@ -131,6 +146,12 @@ struct State {
     bool tookAutoHide = false;
     bool hidTaskbar = false;
     ULONG_PTR gdiplusToken = 0;
+    // Edicion del dock (arrastrar para reordenar / sacar).
+    int dragIndex = -1;  // indice (fijado) pulsado, -1 si ninguno
+    bool dragging = false;
+    bool dragOut = false;  // soltar aqui = quitar del Dock
+    int dragStartX = 0, dragStartY = 0;
+    float dragX = 0;
     std::map<std::wstring, std::shared_ptr<Gdiplus::Bitmap>> iconCache;
 } g;
 
@@ -610,6 +631,11 @@ void Layout() {
         }
         item.rect = {x, iconBottom - size - lift, size, size};
         item.slot = {x - gap / 2, 0, size + gap, (float)g.winH};
+        if (g.dragging && (int)i == g.dragIndex) {
+            // El icono arrastrado sigue al cursor; su hueco (slot) se queda.
+            item.rect.x = g.dragX - size / 2;
+            item.rect.y -= Px(g.dragOut ? 22 : 8);
+        }
         x += size + gap;
     }
 }
@@ -706,13 +732,16 @@ void Render() {
 
         if (g.hovered >= 0 && g.hovered < (int)g.items.size() && g.slide < 0.5) {
             const Item& item = g.items[g.hovered];
-            if (!item.name.empty()) {
+            const std::wstring label =
+                (g.dragging && g.dragOut) ? std::wstring(L"Quitar del Dock")
+                                          : item.name;
+            if (!label.empty()) {
                 Gdiplus::FontFamily family(L"Segoe UI");
                 Gdiplus::Font font(&family, Px(12), Gdiplus::FontStyleRegular,
                                    Gdiplus::UnitPixel);
                 Gdiplus::RectF bounds;
                 Gdiplus::PointF origin(0, 0);
-                gfx.MeasureString(item.name.c_str(), -1, &font, origin, &bounds);
+                gfx.MeasureString(label.c_str(), -1, &font, origin, &bounds);
                 const float w = bounds.Width + Px(18);
                 const float h = bounds.Height + Px(6);
                 float x = item.rect.x + item.rect.w / 2 - w / 2;
@@ -725,7 +754,7 @@ void Render() {
                 Gdiplus::Pen tipBorder(Gdiplus::Color(60, 255, 255, 255), 1.0f);
                 gfx.DrawPath(&tipBorder, &tip);
                 Gdiplus::SolidBrush text(Gdiplus::Color(255, 245, 245, 247));
-                gfx.DrawString(item.name.c_str(), -1, &font,
+                gfx.DrawString(label.c_str(), -1, &font,
                                Gdiplus::PointF(x + Px(9), y + Px(3)), &text);
             }
         }
@@ -818,7 +847,7 @@ void Tick() {
     if (g.cfg.autoHide) {
         const bool atEdge =
             onMonitor && cursor.y >= g.monitor.bottom - (int)Px(g.cfg.reveal);
-        if (atEdge || inDock) {
+        if (atEdge || inDock || g.dragging) {
             g.leaveSince = 0;
             if (!g.revealSince) g.revealSince = now;
             slideTarget = (now - g.revealSince >= (DWORD)g.cfg.showDelay) ? 0 : g.slide;
@@ -853,7 +882,7 @@ void Tick() {
         const float center = cx + s / 2;
         cx += s + gap;
         double target = 1.0;
-        if (inDock) {
+        if (inDock && !g.dragging) {
             const double t = std::fabs(mx - center) / range;
             if (t < 1.0)
                 target = 1.0 + (g.cfg.magnification - 1.0) * 0.5 *
@@ -879,6 +908,7 @@ void Tick() {
             }
         }
     }
+    if (g.dragging) hovered = g.dragIndex;
     if (hovered != g.hovered) {
         g.hovered = hovered;
         g.needRender = true;
@@ -927,6 +957,103 @@ void ActivateItem(int index) {
     }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Edicion del dock (agregar / quitar / reordenar / apariencia)
+
+void SetSettingInt(const wchar_t* key, int value) {
+    wchar_t text[16];
+    swprintf_s(text, L"%d", value);
+    WritePrivateProfileStringW(L"settings", key, text, whc::IniPath().c_str());
+}
+
+// Vuelve a leer settings.ini y redibuja (cambios de apariencia).
+void ApplyConfigChange() {
+    LoadConfig();
+    ComputeWindowSize();
+    g.needRender = true;
+}
+
+// Guarda la lista de fijadas y reconstruye el dock.
+void AfterPinnedChange() {
+    SavePinned();
+    Refresh();
+    ComputeWindowSize();
+    g.needRender = true;
+}
+
+bool SamePinned(const PinnedDef& a, const PinnedDef& b) {
+    if (_wcsicmp(a.path.c_str(), b.path.c_str()) == 0) return true;
+    return !a.exe.empty() && a.exe == b.exe;
+}
+
+// Fija una ruta (exe, acceso directo, carpeta...) en la posicion dada.
+// Devuelve false si ya estaba o la ruta esta vacia.
+bool PinPath(const std::wstring& path, int position) {
+    if (path.empty()) return false;
+    PinnedDef def = MakePinned(path);
+    for (const auto& existing : g.pinned)
+        if (SamePinned(existing, def)) return false;
+    position = std::clamp(position, 0, (int)g.pinned.size());
+    g.pinned.insert(g.pinned.begin() + position, std::move(def));
+    return true;
+}
+
+// Mueve una app fijada de 'from' a 'to' (g.pinned y los primeros items van
+// en el mismo orden).
+void MovePinned(int from, int to) {
+    const int n = (int)g.pinned.size();
+    if (from < 0 || to < 0 || from >= n || to >= n || from == to) return;
+    if ((int)g.items.size() < n) return;
+    if (from < to) {
+        std::rotate(g.pinned.begin() + from, g.pinned.begin() + from + 1,
+                    g.pinned.begin() + to + 1);
+        std::rotate(g.items.begin() + from, g.items.begin() + from + 1,
+                    g.items.begin() + to + 1);
+    } else {
+        std::rotate(g.pinned.begin() + to, g.pinned.begin() + from,
+                    g.pinned.begin() + from + 1);
+        std::rotate(g.items.begin() + to, g.items.begin() + from,
+                    g.items.begin() + from + 1);
+    }
+}
+
+// Posicion de insercion (entre las fijadas) para una coordenada x.
+int InsertIndexForX(float x) {
+    int index = 0;
+    for (size_t i = 0; i < g.items.size() && g.items[i].pinned; i++) {
+        if (x > g.items[i].slot.x + g.items[i].slot.w / 2) index = (int)i + 1;
+    }
+    return index;
+}
+
+HMENU MakeChoiceMenu(const int* values, size_t count, UINT base, int current,
+                     const wchar_t* suffix) {
+    HMENU sub = CreatePopupMenu();
+    for (size_t i = 0; i < count; i++) {
+        wchar_t label[32];
+        swprintf_s(label, L"%d%s", values[i], suffix);
+        AppendMenuW(sub, MF_STRING | (values[i] == current ? MF_CHECKED : 0),
+                    base + (UINT)i, label);
+    }
+    return sub;
+}
+
+void AddAppWithDialog() {
+    wchar_t file[MAX_PATH * 2] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g.hwnd;
+    ofn.lpstrFilter = L"Aplicaciones y accesos directos\0*.exe;*.lnk\0"
+                      L"Todos los archivos\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = ARRAYSIZE(file);
+    ofn.lpstrTitle = L"Agregar al Dock";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
+                OFN_DONTADDTORECENT;
+    if (GetOpenFileNameW(&ofn) && PinPath(file, (int)g.pinned.size()))
+        AfterPinnedChange();
+}
+
 void ShowMenu(int index, POINT screenPoint) {
     HMENU menu = CreatePopupMenu();
     const bool hasItem = index >= 0 && index < (int)g.items.size();
@@ -940,8 +1067,47 @@ void ShowMenu(int index, POINT screenPoint) {
         if (!item.path.empty())
             AppendMenuW(menu, MF_STRING, kMenuPin,
                         item.pinned ? L"Quitar del Dock" : L"Mantener en el Dock");
+        if (item.pinned) {
+            AppendMenuW(menu, MF_STRING | (index > 0 ? 0 : MF_GRAYED),
+                        kMenuMoveLeft, L"Mover a la izquierda");
+            AppendMenuW(menu,
+                        MF_STRING | (index + 1 < (int)g.pinned.size() ? 0 : MF_GRAYED),
+                        kMenuMoveRight, L"Mover a la derecha");
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
+    AppendMenuW(menu, MF_STRING, kMenuAdd, L"Agregar aplicación…");
+    {
+        HMENU look = CreatePopupMenu();
+        AppendMenuW(look, MF_POPUP,
+                    (UINT_PTR)MakeChoiceMenu(kSizeOptions, ARRAYSIZE(kSizeOptions),
+                                             kMenuSizeBase, g.cfg.iconSize, L" px"),
+                    L"Tamaño de iconos");
+        AppendMenuW(look, MF_POPUP,
+                    (UINT_PTR)MakeChoiceMenu(
+                        kMagOptions, ARRAYSIZE(kMagOptions), kMenuMagBase,
+                        (int)std::lround(g.cfg.magnification * 100), L"%"),
+                    L"Magnificación");
+        AppendMenuW(look, MF_POPUP,
+                    (UINT_PTR)MakeChoiceMenu(
+                        kOpacityOptions, ARRAYSIZE(kOpacityOptions),
+                        kMenuOpacityBase, (int)std::lround(g.cfg.opacity * 100),
+                        L"%"),
+                    L"Opacidad del fondo");
+        AppendMenuW(look, MF_POPUP,
+                    (UINT_PTR)MakeChoiceMenu(kGapOptions, ARRAYSIZE(kGapOptions),
+                                             kMenuGapBase, g.cfg.gap, L" px"),
+                    L"Separación entre iconos");
+        AppendMenuW(look, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(look, MF_STRING | (g.cfg.background ? MF_CHECKED : 0),
+                    kMenuToggleBackground, L"Mostrar fondo");
+        AppendMenuW(look, MF_STRING | (g.cfg.dots ? MF_CHECKED : 0),
+                    kMenuToggleDots, L"Punto en apps abiertas");
+        AppendMenuW(look, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(look, MF_STRING, kMenuResetLook, L"Restablecer apariencia");
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)look, L"Personalizar Dock");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g.cfg.autoHide ? MF_CHECKED : 0),
                 kMenuAutoHide, L"Ocultar automáticamente");
     AppendMenuW(menu, MF_STRING, kMenuQuit, L"Salir de Mac Island && Dock");
@@ -952,7 +1118,67 @@ void ShowMenu(int index, POINT screenPoint) {
     PostMessageW(g.hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
+    auto choice = [&](UINT base, size_t count) {
+        return command >= base && command < base + (UINT)count;
+    };
+    if (choice(kMenuSizeBase, ARRAYSIZE(kSizeOptions))) {
+        SetSettingInt(L"dock.iconSize", kSizeOptions[command - kMenuSizeBase]);
+        ApplyConfigChange();
+        return;
+    }
+    if (choice(kMenuMagBase, ARRAYSIZE(kMagOptions))) {
+        SetSettingInt(L"icons.magnification", kMagOptions[command - kMenuMagBase]);
+        ApplyConfigChange();
+        return;
+    }
+    if (choice(kMenuOpacityBase, ARRAYSIZE(kOpacityOptions))) {
+        SetSettingInt(L"dock.backgroundOpacity",
+                      kOpacityOptions[command - kMenuOpacityBase]);
+        ApplyConfigChange();
+        return;
+    }
+    if (choice(kMenuGapBase, ARRAYSIZE(kGapOptions))) {
+        SetSettingInt(L"dock.iconGap", kGapOptions[command - kMenuGapBase]);
+        ApplyConfigChange();
+        return;
+    }
+
     switch (command) {
+        case kMenuAdd:
+            AddAppWithDialog();
+            break;
+        case kMenuMoveLeft:
+            if (hasItem && g.items[index].pinned) {
+                MovePinned(index, index - 1);
+                AfterPinnedChange();
+            }
+            break;
+        case kMenuMoveRight:
+            if (hasItem && g.items[index].pinned) {
+                MovePinned(index, index + 1);
+                AfterPinnedChange();
+            }
+            break;
+        case kMenuToggleBackground:
+            SetSettingInt(L"dock.background", g.cfg.background ? 0 : 1);
+            ApplyConfigChange();
+            break;
+        case kMenuToggleDots:
+            SetSettingInt(L"dock.dotIndicator", g.cfg.dots ? 0 : 1);
+            ApplyConfigChange();
+            break;
+        case kMenuResetLook:
+            SetSettingInt(L"dock.iconSize", 48);
+            SetSettingInt(L"dock.iconGap", 8);
+            SetSettingInt(L"dock.bottomGap", 8);
+            SetSettingInt(L"dock.cornerRadius", 16);
+            SetSettingInt(L"dock.background", 1);
+            SetSettingInt(L"dock.backgroundOpacity", 40);
+            SetSettingInt(L"dock.dotIndicator", 1);
+            SetSettingInt(L"icons.magnification", 150);
+            SetSettingInt(L"icons.magnificationRange", 140);
+            ApplyConfigChange();
+            break;
         case kMenuOpen:
             if (hasItem) LaunchItem(g.items[index]);
             break;
@@ -1008,9 +1234,102 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 }
             }
             return 0;
-        case WM_LBUTTONUP:
-            ActivateItem(HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)));
+        case WM_LBUTTONDOWN: {
+            const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            const int index = HitTest(x, y);
+            g.dragging = false;
+            g.dragOut = false;
+            g.dragIndex = -1;
+            if (index >= 0 && g.items[index].pinned) {
+                g.dragIndex = index;
+                g.dragStartX = x;
+                g.dragStartY = y;
+                SetCapture(hwnd);
+            }
             return 0;
+        }
+        case WM_MOUSEMOVE:
+            if (g.dragIndex >= 0 && (wParam & MK_LBUTTON)) {
+                const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+                const int threshold = (int)Px(6);
+                if (!g.dragging && (std::abs(x - g.dragStartX) > threshold ||
+                                    std::abs(y - g.dragStartY) > threshold)) {
+                    g.dragging = true;
+                }
+                if (g.dragging) {
+                    g.dragX = (float)x;
+                    g.dragOut = (float)y < g.panel.y - Px(60);
+                    if (!g.dragOut) {
+                        int target = g.dragIndex;
+                        float best = 1e9f;
+                        for (size_t i = 0; i < g.items.size() && g.items[i].pinned; i++) {
+                            const float center =
+                                g.items[i].slot.x + g.items[i].slot.w / 2;
+                            const float distance = std::fabs((float)x - center);
+                            if (distance < best) {
+                                best = distance;
+                                target = (int)i;
+                            }
+                        }
+                        if (target != g.dragIndex) {
+                            MovePinned(g.dragIndex, target);
+                            g.dragIndex = target;
+                            Layout();  // slots nuevos antes del siguiente movimiento
+                        }
+                    }
+                    g.needRender = true;
+                }
+            }
+            return 0;
+        case WM_LBUTTONUP: {
+            const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            if (g.dragIndex >= 0) {
+                const bool wasDragging = g.dragging;
+                const bool remove = g.dragOut;
+                const int index = g.dragIndex;
+                g.dragIndex = -1;
+                g.dragging = false;
+                g.dragOut = false;
+                ReleaseCapture();
+                if (wasDragging) {
+                    if (remove && index < (int)g.pinned.size())
+                        g.pinned.erase(g.pinned.begin() + index);
+                    AfterPinnedChange();
+                    return 0;
+                }
+            }
+            ActivateItem(HitTest(x, y));
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            if (g.dragIndex >= 0) {  // se perdio el raton a mitad de arrastre
+                const bool wasDragging = g.dragging;
+                g.dragIndex = -1;
+                g.dragging = false;
+                g.dragOut = false;
+                if (wasDragging) AfterPinnedChange();
+                g.needRender = true;
+            }
+            return 0;
+        case WM_DROPFILES: {
+            HDROP drop = (HDROP)wParam;
+            POINT point{};
+            DragQueryPoint(drop, &point);
+            int position = InsertIndexForX((float)point.x);
+            const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+            bool changed = false;
+            for (UINT i = 0; i < count; i++) {
+                wchar_t file[MAX_PATH * 2];
+                if (DragQueryFileW(drop, i, file, ARRAYSIZE(file)) &&
+                    PinPath(file, position)) {
+                    position++;
+                    changed = true;
+                }
+            }
+            DragFinish(drop);
+            if (changed) AfterPinnedChange();
+            return 0;
+        }
         case WM_MBUTTONUP: {
             const int index = HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             if (index >= 0) LaunchItem(g.items[index]);
@@ -1070,6 +1389,7 @@ DWORD WINAPI ThreadProc(LPVOID) {
         g.monitor.bottom - g.winH, g.winW, g.winH, nullptr, nullptr,
         wc.hInstance, nullptr);
     if (g.hwnd) {
+        DragAcceptFiles(g.hwnd, TRUE);
         ApplyTaskbarMode();
         g.lastTick = GetTickCount();
         Render();

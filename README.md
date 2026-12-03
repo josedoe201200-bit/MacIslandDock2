@@ -46,6 +46,17 @@ cmake --build build --config Release
   (mantener/quitar del Dock, cerrar, ocultar automáticamente). Las apps fijadas se importan
   la primera vez desde las fijadas en la barra de Windows.
 
+### Modificar el Dock
+- **Reordenar:** arrastra un icono fijado a izquierda/derecha y suéltalo.
+- **Quitar:** arrastra un icono fijado hacia arriba, fuera del dock (aparece «Quitar del Dock»), y suéltalo.
+  También: clic derecho → *Quitar del Dock*.
+- **Agregar:** arrastra un `.exe`, acceso directo, carpeta o archivo desde el Explorador y suéltalo en el
+  dock (se inserta donde lo sueltes), o clic derecho → *Agregar aplicación…*. Una app abierta se fija con
+  clic derecho → *Mantener en el Dock*.
+- **Mover sin arrastrar:** clic derecho sobre el icono → *Mover a la izquierda / derecha*.
+- **Apariencia:** clic derecho → *Personalizar Dock* (tamaño de iconos, magnificación, opacidad del fondo,
+  separación, mostrar fondo, punto de app abierta, restablecer). Se guarda en `settings.ini`.
+
 ## Ajustes de `settings.ini` (sección `[settings]`)
 `dock.enabled`, `dock.taskbar`, `dock.iconSize` (24–64), `dock.iconGap`, `dock.bottomGap`,
 `dock.cornerRadius`, `dock.background`, `dock.backgroundOpacity` (0–100),
